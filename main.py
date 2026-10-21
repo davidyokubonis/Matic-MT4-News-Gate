@@ -1,7 +1,10 @@
 import os
 import json
 import logging
+import sqlite3
+import time
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytz
 import requests
@@ -16,6 +19,10 @@ log = logging.getLogger(__name__)
 
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
 FORWARD_WEBHOOK_URL = os.getenv("FORWARD_WEBHOOK_URL", "")
+STATE_DB_PATH = os.getenv(
+    "NEWS_GATE_STATE_DB",
+    str(Path(__file__).with_name("news_gate_state.sqlite3")),
+)
 NY_TZ = pytz.timezone("America/New_York")
 UTC_TZ = pytz.utc
 
@@ -23,7 +30,9 @@ FF_FEED_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 CACHE_TTL_SECONDS = 15 * 60
 
 WINDOW_LEAD_MINUTES = 5
-WINDOW_TRAIL_HOURS = 5
+WINDOW_TRAIL_HOURS = 3.5
+CURRENCY_COOLDOWN_HOURS = 3
+CURRENCY_COOLDOWN_SECONDS = int(CURRENCY_COOLDOWN_HOURS * 60 * 60)
 
 ENABLE_CORRELATED_NEWS = True
 
@@ -73,8 +82,11 @@ _cache_status: str = "empty"
 
 def _fetch_ff_calendar() -> tuple[list[tuple[str, datetime]], str]:
     try:
-        resp = requests.get(FF_FEED_URL, timeout=10,
-                            headers={"User-Agent": "MATIC-News-Gate/1.0"})
+        resp = requests.get(
+            FF_FEED_URL,
+            timeout=10,
+            headers={"User-Agent": "MATIC-News-Gate/1.0"},
+        )
         resp.raise_for_status()
         data = resp.json()
     except Exception as exc:
@@ -85,9 +97,11 @@ def _fetch_ff_calendar() -> tuple[list[tuple[str, datetime]], str]:
     for item in data:
         if str(item.get("impact", "")).strip().lower() not in ("high", "medium"):
             continue
+
         currency = str(item.get("country", "")).strip().upper()
         if not currency:
             continue
+
         date_str = item.get("date", "")
         try:
             dt_utc = datetime.fromisoformat(date_str)
@@ -97,9 +111,13 @@ def _fetch_ff_calendar() -> tuple[list[tuple[str, datetime]], str]:
         except Exception as exc:
             log.warning("Could not parse date %r: %s", date_str, exc)
             continue
+
         events.append((currency, dt_ny))
 
-    log.info("Forex Factory feed loaded: %d high/medium-impact events this week", len(events))
+    log.info(
+        "Forex Factory feed loaded: %d high/medium-impact events this week",
+        len(events),
+    )
     return events, "ok"
 
 
@@ -107,7 +125,11 @@ def get_news_events() -> list[tuple[str, datetime]]:
     global _cache_events, _cache_fetched_at, _cache_status
 
     now = datetime.now(UTC_TZ)
-    cache_age = (now - _cache_fetched_at).total_seconds() if _cache_fetched_at else None
+    cache_age = (
+        (now - _cache_fetched_at).total_seconds()
+        if _cache_fetched_at
+        else None
+    )
 
     if _cache_fetched_at is None or cache_age > CACHE_TTL_SECONDS:
         events, status = _fetch_ff_calendar()
@@ -119,10 +141,16 @@ def get_news_events() -> list[tuple[str, datetime]]:
             if _cache_fetched_at is not None:
                 age_min = int(cache_age // 60)
                 _cache_status = f"stale_cache ({age_min}m old)"
-                log.warning("Using stale FF cache (%dm old) — feed unreachable", age_min)
+                log.warning(
+                    "Using stale FF cache (%dm old) — feed unreachable",
+                    age_min,
+                )
             else:
                 _cache_status = "feed_unreachable"
-                log.error("FF feed unreachable and no cache available — blocking all alerts")
+                log.error(
+                    "FF feed unreachable and no cache available — "
+                    "blocking all alerts"
+                )
                 return []
 
     return _cache_events
@@ -143,9 +171,163 @@ def parse_symbol(symbol: str) -> tuple[str, str] | None:
     return None
 
 
-def build_event_windows(events: list[datetime]) -> list[tuple[datetime, datetime]]:
-    """Each news event gets its own window; overlapping windows are handled
-    by checking membership individually rather than merging into one span."""
+def _connect_state_db() -> sqlite3.Connection:
+    """Open the shared SQLite store used for cross-worker currency cooldowns."""
+    db_path = os.path.abspath(STATE_DB_PATH)
+    os.makedirs(os.path.dirname(db_path), exist_ok=True)
+    connection = sqlite3.connect(db_path, timeout=10)
+    connection.execute("PRAGMA busy_timeout = 10000")
+    return connection
+
+
+def initialize_state_db() -> None:
+    """Create the cooldown table before the server starts accepting requests."""
+    with _connect_state_db() as connection:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS currency_cooldowns (
+                currency TEXT PRIMARY KEY,
+                locked_until REAL NOT NULL,
+                source_symbol TEXT NOT NULL
+            )
+            """
+        )
+
+
+def get_active_currency_cooldowns(
+    now_epoch: float | None = None,
+) -> dict[str, dict[str, float | str]]:
+    """Return active currency locks shared by all Gunicorn workers."""
+    now = time.time() if now_epoch is None else now_epoch
+    with _connect_state_db() as connection:
+        rows = connection.execute(
+            """
+            SELECT currency, locked_until, source_symbol
+            FROM currency_cooldowns
+            WHERE locked_until > ?
+            """,
+            (now,),
+        ).fetchall()
+
+    return {
+        currency: {
+            "locked_until": locked_until,
+            "source_symbol": source_symbol,
+        }
+        for currency, locked_until, source_symbol in rows
+    }
+
+
+def get_symbol_cooldown_reason(
+    symbol: str,
+    now_epoch: float | None = None,
+) -> str | None:
+    """Explain whether either currency in a pair is currently reserved."""
+    currencies = parse_symbol(symbol)
+    if currencies is None:
+        return None
+
+    now = time.time() if now_epoch is None else now_epoch
+    active = get_active_currency_cooldowns(now)
+    conflicts = []
+
+    for currency in currencies:
+        lock = active.get(currency)
+        if lock:
+            remaining_minutes = max(
+                1,
+                int((float(lock["locked_until"]) - now + 59) // 60),
+            )
+            conflicts.append(
+                f"{currency} is locked by {lock['source_symbol']} "
+                f"for about {remaining_minutes} more minute(s)"
+            )
+
+    if not conflicts:
+        return None
+
+    return "Currency cooldown active: " + "; ".join(conflicts) + "."
+
+
+def reserve_symbol_currencies(
+    symbol: str,
+    now_epoch: float | None = None,
+) -> tuple[bool, str, float | None]:
+    """Atomically reserve both currencies for three hours across workers."""
+    currencies = parse_symbol(symbol)
+    if currencies is None:
+        return False, f"Cannot parse symbol '{symbol}'", None
+
+    now = time.time() if now_epoch is None else now_epoch
+    locked_until = now + CURRENCY_COOLDOWN_SECONDS
+    connection = _connect_state_db()
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute(
+            "DELETE FROM currency_cooldowns WHERE locked_until <= ?",
+            (now,),
+        )
+        rows = connection.execute(
+            """
+            SELECT currency, locked_until, source_symbol
+            FROM currency_cooldowns
+            WHERE currency IN (?, ?) AND locked_until > ?
+            """,
+            (*currencies, now),
+        ).fetchall()
+
+        if rows:
+            connection.rollback()
+            conflicts = []
+            for currency, expiry, source_symbol in rows:
+                remaining_minutes = max(
+                    1,
+                    int((expiry - now + 59) // 60),
+                )
+                conflicts.append(
+                    f"{currency} is locked by {source_symbol} "
+                    f"for about {remaining_minutes} more minute(s)"
+                )
+
+            return (
+                False,
+                "Currency cooldown active: " + "; ".join(conflicts) + ".",
+                None,
+            )
+
+        clean_symbol = normalize_symbol(symbol)
+        connection.executemany(
+            """
+            INSERT INTO currency_cooldowns (currency, locked_until, source_symbol)
+            VALUES (?, ?, ?)
+            ON CONFLICT(currency) DO UPDATE SET
+                locked_until = excluded.locked_until,
+                source_symbol = excluded.source_symbol
+            """,
+            [
+                (currency, locked_until, clean_symbol)
+                for currency in currencies
+            ],
+        )
+        connection.commit()
+        return True, "Currency cooldown started.", locked_until
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+initialize_state_db()
+
+
+def build_event_windows(
+    events: list[datetime],
+) -> list[tuple[datetime, datetime]]:
+    """Give each news event its own window."""
     windows = [
         (
             event_dt + timedelta(minutes=WINDOW_LEAD_MINUTES),
@@ -156,7 +338,10 @@ def build_event_windows(events: list[datetime]) -> list[tuple[datetime, datetime
     return sorted(windows)
 
 
-def is_alert_allowed(symbol: str, now_ny: datetime) -> tuple[bool, str]:
+def is_alert_allowed(
+    symbol: str,
+    now_ny: datetime,
+) -> tuple[bool, str]:
     currencies = parse_symbol(symbol)
     if currencies is None:
         return False, f"Cannot parse symbol '{symbol}'"
@@ -192,19 +377,21 @@ def is_alert_allowed(symbol: str, now_ny: datetime) -> tuple[bool, str]:
                 f"{end.strftime('%Y-%m-%d %H:%M')} NY]."
             )
 
-    upcoming = [w for w in windows if now_ny < w[0]]
+    upcoming = [window for window in windows if now_ny < window[0]]
     if upcoming:
         start, _ = min(upcoming)
         wait_secs = int((start - now_ny).total_seconds())
         return False, (
-            f"Too early — next window opens at {start.strftime('%Y-%m-%d %H:%M')} NY "
+            f"Too early — next window opens at "
+            f"{start.strftime('%Y-%m-%d %H:%M')} NY "
             f"({wait_secs}s from now)."
         )
 
     last_end = max(end for _, end in windows)
     return False, (
-        f"All news windows for {base}/{quote} have closed (last one ended "
-        f"{last_end.strftime('%Y-%m-%d %H:%M')} NY). Next window opens with new news."
+        f"All news windows for {base}/{quote} have closed "
+        f"(last one ended {last_end.strftime('%Y-%m-%d %H:%M')} NY). "
+        "Next window opens with new news."
     )
 
 
@@ -213,7 +400,10 @@ def extract_symbol_from_text(body: str) -> str:
     return parts[1] if len(parts) >= 2 else ""
 
 
-def forward_alert(body: str | dict, is_text: bool) -> requests.Response:
+def forward_alert(
+    body: str | dict,
+    is_text: bool,
+) -> requests.Response:
     if is_text:
         return requests.post(
             FORWARD_WEBHOOK_URL,
@@ -221,6 +411,7 @@ def forward_alert(body: str | dict, is_text: bool) -> requests.Response:
             timeout=10,
             headers={"Content-Type": "text/plain"},
         )
+
     return requests.post(
         FORWARD_WEBHOOK_URL,
         json=body,
@@ -232,31 +423,70 @@ def forward_alert(body: str | dict, is_text: bool) -> requests.Response:
 @app.route("/webhook", methods=["POST"])
 def webhook():
     if WEBHOOK_SECRET:
-        provided = request.args.get("secret") or request.headers.get("X-Webhook-Secret", "")
+        provided = (
+            request.args.get("secret")
+            or request.headers.get("X-Webhook-Secret", "")
+        )
         if provided != WEBHOOK_SECRET:
             log.warning("Webhook received with invalid secret")
             return jsonify({"status": "unauthorized"}), 401
 
     raw_body = request.data.decode("utf-8").strip()
-
     content_type = request.content_type or ""
-    is_text = not raw_body.startswith("{") and "json" not in content_type.lower()
+    is_text = (
+        not raw_body.startswith("{")
+        and "json" not in content_type.lower()
+    )
 
     if is_text:
         symbol = extract_symbol_from_text(raw_body)
         if not symbol:
-            log.warning("Could not extract symbol from plain-text body: %r", raw_body)
-            return jsonify({"status": "blocked", "reason": "Could not parse symbol from message"}), 200
+            log.warning(
+                "Could not extract symbol from plain-text body: %r",
+                raw_body,
+            )
+            return jsonify({
+                "status": "blocked",
+                "reason": "Could not parse symbol from message",
+            }), 200
+
     else:
         try:
             payload = json.loads(raw_body)
         except Exception as exc:
             log.error("Failed to parse JSON body: %s", exc)
-            return jsonify({"status": "error", "message": "Invalid JSON body"}), 400
+            return jsonify({
+                "status": "error",
+                "message": "Invalid JSON body",
+            }), 400
+
         symbol = payload.get("symbol") or payload.get("ticker") or ""
         if not symbol:
             log.warning("JSON payload missing 'symbol' field: %s", payload)
-            return jsonify({"status": "blocked", "reason": "No symbol in payload"}), 200
+            return jsonify({
+                "status": "blocked",
+                "reason": "No symbol in payload",
+            }), 200
+
+    try:
+        cooldown_reason = get_symbol_cooldown_reason(symbol)
+    except (sqlite3.Error, OSError):
+        log.exception("Cooldown state unavailable — blocking alert")
+        return jsonify({
+            "status": "error",
+            "message": "Cooldown state unavailable; alert was not forwarded",
+        }), 503
+
+    if cooldown_reason:
+        log.info(
+            "Alert blocked | symbol=%s | %s",
+            symbol,
+            cooldown_reason,
+        )
+        return jsonify({
+            "status": "blocked",
+            "reason": cooldown_reason,
+        }), 200
 
     now_ny = datetime.now(NY_TZ)
     allowed, reason = is_alert_allowed(symbol, now_ny)
@@ -275,20 +505,61 @@ def webhook():
 
     if not FORWARD_WEBHOOK_URL:
         log.error("FORWARD_WEBHOOK_URL is not set — cannot forward alert")
-        return jsonify({"status": "error", "message": "FORWARD_WEBHOOK_URL not configured"}), 500
+        return jsonify({
+            "status": "error",
+            "message": "FORWARD_WEBHOOK_URL not configured",
+        }), 500
+
+    # Reserve before forwarding so simultaneous requests handled by separate
+    # Gunicorn workers cannot both pass with a shared currency.
+    try:
+        reserved, cooldown_reason, locked_until = reserve_symbol_currencies(
+            symbol
+        )
+    except (sqlite3.Error, OSError):
+        log.exception("Cooldown state unavailable — blocking alert")
+        return jsonify({
+            "status": "error",
+            "message": "Cooldown state unavailable; alert was not forwarded",
+        }), 503
+
+    if not reserved:
+        log.info(
+            "Alert blocked | symbol=%s | %s",
+            symbol,
+            cooldown_reason,
+        )
+        return jsonify({
+            "status": "blocked",
+            "reason": cooldown_reason,
+        }), 200
 
     try:
         forward_body = raw_body if is_text else payload
         resp = forward_alert(forward_body, is_text=is_text)
-        log.info("Forwarded alert for %s — upstream status %s", symbol, resp.status_code)
+        log.info(
+            "Forwarded alert for %s — upstream status %s",
+            symbol,
+            resp.status_code,
+        )
         return jsonify({
             "status": "forwarded",
             "reason": reason,
             "upstream_status": resp.status_code,
+            "currency_cooldown_until_utc": datetime.fromtimestamp(
+                locked_until,
+                tz=UTC_TZ,
+            ).isoformat(),
         }), 200
+
     except requests.RequestException as exc:
+        # Keep the cooldown after a timeout: the bridge may have received the
+        # request even if this service did not receive its response.
         log.error("Failed to forward alert: %s", exc)
-        return jsonify({"status": "error", "message": str(exc)}), 502
+        return jsonify({
+            "status": "error",
+            "message": str(exc),
+        }), 502
 
 
 @app.route("/status", methods=["GET"])
@@ -300,18 +571,48 @@ def status():
     by_currency: dict[str, list[str]] = {}
     for currency, event_dt in all_events:
         if event_dt.strftime("%Y-%m-%d") == today_str:
-            by_currency.setdefault(currency, []).append(event_dt.strftime("%H:%M"))
+            by_currency.setdefault(currency, []).append(
+                event_dt.strftime("%H:%M")
+            )
 
-    test_pairs = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "NZDUSD", "USDCAD", "USDCHF",
-                  "GBPJPY", "EURJPY", "AUDNZD"]
+    test_pairs = [
+        "EURUSD",
+        "GBPUSD",
+        "USDJPY",
+        "AUDUSD",
+        "NZDUSD",
+        "USDCAD",
+        "USDCHF",
+        "GBPJPY",
+        "EURJPY",
+        "AUDNZD",
+    ]
     windows = {}
-    for sym in test_pairs:
-        allowed, reason = is_alert_allowed(sym, now_ny)
-        windows[sym] = {"allowed": allowed, "reason": reason}
+    active_cooldowns = get_active_currency_cooldowns()
+
+    for symbol in test_pairs:
+        allowed, reason = is_alert_allowed(symbol, now_ny)
+        currencies = parse_symbol(symbol) or ()
+        locked = [
+            currency
+            for currency in currencies
+            if currency in active_cooldowns
+        ]
+
+        if locked:
+            allowed = False
+            reason = get_symbol_cooldown_reason(symbol) or reason
+
+        windows[symbol] = {
+            "allowed": allowed,
+            "reason": reason,
+        }
 
     cache_age_str = None
     if _cache_fetched_at:
-        age_secs = int((datetime.now(UTC_TZ) - _cache_fetched_at).total_seconds())
+        age_secs = int(
+            (datetime.now(UTC_TZ) - _cache_fetched_at).total_seconds()
+        )
         cache_age_str = f"{age_secs}s ago"
 
     return jsonify({
@@ -324,6 +625,21 @@ def status():
         },
         "news_today": by_currency,
         "windows": windows,
+        "currency_cooldowns": [
+            {
+                "currency": currency,
+                "locked_by": lock["source_symbol"],
+                "locked_until_utc": datetime.fromtimestamp(
+                    float(lock["locked_until"]),
+                    tz=UTC_TZ,
+                ).isoformat(),
+                "remaining_seconds": max(
+                    0,
+                    int(float(lock["locked_until"]) - time.time()),
+                ),
+            }
+            for currency, lock in active_cooldowns.items()
+        ],
     })
 
 
