@@ -1,5 +1,6 @@
 import os
 import json
+import hmac
 import logging
 import sqlite3
 import time
@@ -10,10 +11,13 @@ import pytz
 import requests
 from flask import Flask, request, jsonify
 from dotenv import load_dotenv
+import market_data
+import volatility_engine
 
 load_dotenv()
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
 
@@ -34,6 +38,90 @@ WINDOW_TRAIL_HOURS = 5.5
 CURRENCY_BURST_MINUTES = 5
 CURRENCY_BURST_SECONDS = CURRENCY_BURST_MINUTES * 60
 COOLDOWN_POLICY_VERSION = "currency-burst-5m-v1"
+
+MARKET_DATA_SECRET = os.getenv("MARKET_DATA_SECRET", "")
+VOLATILITY_GATE_MODE = os.getenv("VOLATILITY_GATE_MODE", "off").strip().lower()
+if VOLATILITY_GATE_MODE not in {"off", "shadow", "enforce"}:
+    raise RuntimeError("VOLATILITY_GATE_MODE must be off, shadow, or enforce")
+
+
+def _positive_env_float(name: str, default: float) -> float:
+    try:
+        value = float(os.getenv(name, str(default)))
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be numeric") from exc
+    if value <= 0:
+        raise RuntimeError(f"{name} must be greater than zero")
+    return value
+
+
+def _positive_env_int(name: str, default: int) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be an integer") from exc
+    if value <= 0:
+        raise RuntimeError(f"{name} must be greater than zero")
+    return value
+
+
+def _load_spread_limits() -> dict[str, float]:
+    raw = os.getenv("VOL_SPREAD_MAX_PIPS_JSON", "{}")
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("VOL_SPREAD_MAX_PIPS_JSON must be valid JSON") from exc
+    if not isinstance(value, dict):
+        raise RuntimeError("VOL_SPREAD_MAX_PIPS_JSON must be a JSON object")
+    limits: dict[str, float] = {}
+    for raw_symbol, raw_limit in value.items():
+        symbol = market_data.normalize_pair(raw_symbol)
+        if not symbol:
+            raise RuntimeError(
+                f"VOL_SPREAD_MAX_PIPS_JSON contains invalid FX symbol {raw_symbol!r}"
+            )
+        try:
+            limit = float(raw_limit)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(
+                f"Spread limit for {raw_symbol} must be numeric"
+            ) from exc
+        if limit <= 0:
+            raise RuntimeError(f"Spread limit for {raw_symbol} must be greater than zero")
+        limits[symbol] = limit
+    return limits
+
+
+VOL_MARKET_DATA_MAX_AGE_SECONDS = _positive_env_float(
+    "VOL_MARKET_DATA_MAX_AGE_SECONDS", 30
+)
+VOL_MAX_QUOTE_AGE_SECONDS = _positive_env_float("VOL_MAX_QUOTE_AGE_SECONDS", 120)
+VOL_SPREAD_MAX_PIPS = _load_spread_limits()
+VOL_THRESHOLDS = dict(volatility_engine.DEFAULT_THRESHOLDS)
+for _threshold_key, _env_name, _cast in (
+    ("atr_period", "VOL_ATR_PERIOD", int),
+    ("atr_baseline_periods", "VOL_ATR_BASELINE_PERIODS", int),
+    ("h1_range_low_ratio", "VOL_H1_RANGE_LOW_RATIO", float),
+    ("atr_low_ratio", "VOL_ATR_LOW_RATIO", float),
+    ("velocity_low_ratio", "VOL_VELOCITY_LOW_RATIO", float),
+    ("h1_active_ratio", "VOL_ACTIVE_RATIO", float),
+    ("high_volatility_ratio", "VOL_HIGH_RATIO", float),
+    ("strong_volatility_ratio", "VOL_STRONG_RATIO", float),
+    ("max_relative_spread", "VOL_SPREAD_RELATIVE_MAX", float),
+    ("minimum_spread_samples", "VOL_MIN_SPREAD_SAMPLES", int),
+    ("minimum_h1_candles", "VOL_MIN_H1_CANDLES", int),
+    ("minimum_m15_candles", "VOL_MIN_M15_CANDLES", int),
+    ("minimum_m5_candles", "VOL_MIN_M5_CANDLES", int),
+):
+    try:
+        _value = _cast(os.getenv(_env_name, str(VOL_THRESHOLDS[_threshold_key])))
+    except ValueError as exc:
+        raise RuntimeError(f"{_env_name} has an invalid value") from exc
+    if _value <= 0:
+        raise RuntimeError(f"{_env_name} must be greater than zero")
+    VOL_THRESHOLDS[_threshold_key] = _value
+
+VOLATILITY_ONLY_CLASSIFICATIONS = {"active", "high", "strong"}
 
 ENABLE_CORRELATED_NEWS = True
 
@@ -332,6 +420,7 @@ def reserve_symbol_currencies(
 
 
 initialize_state_db()
+market_data.initialize_market_data_db(STATE_DB_PATH)
 
 
 def build_event_windows(events: list[datetime]) -> list[tuple[datetime, datetime]]:
@@ -420,6 +509,68 @@ def forward_alert(body: str | dict, is_text: bool) -> requests.Response:
     )
 
 
+def assess_volatility(symbol: str) -> dict[str, object]:
+    """Evaluate the newest broker snapshot for one normalized FX pair."""
+    normalized = market_data.normalize_pair(symbol)
+    snapshot = market_data.load_market_snapshot(STATE_DB_PATH, normalized)
+    return volatility_engine.evaluate_market(
+        snapshot,
+        symbol=normalized,
+        thresholds=VOL_THRESHOLDS,
+        max_age_seconds=VOL_MARKET_DATA_MAX_AGE_SECONDS,
+        max_quote_age_seconds=VOL_MAX_QUOTE_AGE_SECONDS,
+        absolute_max_spread_pips=VOL_SPREAD_MAX_PIPS.get(normalized),
+    )
+
+
+def volatility_route_allowed(result: dict[str, object]) -> bool:
+    """Allow a no-news route only for active-or-higher valid volatility."""
+    return (
+        bool(result.get("allowed"))
+        and result.get("classification") in VOLATILITY_ONLY_CLASSIFICATIONS
+    )
+
+
+@app.route("/market-data", methods=["POST"])
+def receive_market_data():
+    """Accept authenticated snapshots from the standalone MT4 sender."""
+    if not MARKET_DATA_SECRET:
+        log.error("MARKET_DATA_SECRET is not configured; market data is disabled")
+        return jsonify({"status": "error", "message": "Market-data receiver is not configured"}), 503
+
+    provided = request.headers.get("X-Market-Data-Secret", "")
+    if not hmac.compare_digest(provided, MARKET_DATA_SECRET):
+        log.warning("Market-data request rejected: invalid authentication")
+        return jsonify({"status": "unauthorized"}), 401
+
+    payload = request.get_json(silent=True)
+    if payload is None:
+        return jsonify({"status": "error", "message": "A JSON request body is required"}), 400
+    try:
+        sent_at, symbols = market_data.validate_market_batch(payload)
+        count = market_data.store_market_batch(
+            STATE_DB_PATH, sent_at, symbols
+        )
+    except market_data.MarketDataError as exc:
+        return jsonify({"status": "error", "message": str(exc)}), 400
+    except (sqlite3.Error, OSError):
+        log.exception("Could not persist incoming MT4 market data")
+        return jsonify({"status": "error", "message": "Market data could not be stored"}), 503
+
+    log.info(
+        "Market data received | symbols=%d | mode=%s",
+        count,
+        VOLATILITY_GATE_MODE,
+    )
+    return jsonify(
+        {
+            "status": "accepted",
+            "symbols_received": count,
+            "received_at_utc": datetime.now(UTC_TZ).isoformat(),
+        }
+    ), 200
+
+
 @app.route("/webhook", methods=["POST"])
 def webhook():
     if WEBHOOK_SECRET:
@@ -463,19 +614,75 @@ def webhook():
         return jsonify({"status": "blocked", "reason": cooldown_reason}), 200
 
     now_ny = datetime.now(NY_TZ)
-    allowed, reason = is_alert_allowed(symbol, now_ny)
+    news_allowed, news_reason = is_alert_allowed(symbol, now_ny)
+    volatility_result = None
+    volatility_summary = None
+    volatility_route_passes = False
+
+    if VOLATILITY_GATE_MODE != "off":
+        volatility_result = assess_volatility(symbol)
+        volatility_route_passes = volatility_route_allowed(volatility_result)
+        volatility_summary = {
+            "classification": volatility_result["classification"],
+            "reasons": volatility_result["reasons"],
+            "metrics": volatility_result["metrics"],
+        }
+        log.info(
+            "Volatility gate | mode=%s | symbol=%s | route_allowed=%s | "
+            "classification=%s | reasons=%s | metrics=%s",
+            VOLATILITY_GATE_MODE,
+            symbol,
+            volatility_route_passes,
+            volatility_result["classification"],
+            json.dumps(volatility_result["reasons"], separators=(",", ":")),
+            json.dumps(volatility_result["metrics"], separators=(",", ":"), sort_keys=True),
+        )
+
+    if news_allowed:
+        allowed = True
+        decision_source = "news"
+        reason = news_reason
+    elif VOLATILITY_GATE_MODE == "enforce" and volatility_route_passes:
+        allowed = True
+        decision_source = "volatility"
+        reason = (
+            f"News filter did not allow this alert. Volatility-only route passed "
+            f"with {volatility_result['classification']} volatility."
+        )
+    else:
+        allowed = False
+        decision_source = None
+        reason = news_reason
+        if volatility_result is not None:
+            classification = volatility_result["classification"]
+            if not volatility_route_passes:
+                reason += (
+                    " Volatility-only route requires active, high, or strong "
+                    f"volatility with valid data and acceptable spread; current "
+                    f"classification is {classification}."
+                )
+            if VOLATILITY_GATE_MODE == "shadow" and volatility_route_passes:
+                log.info(
+                    "Volatility-only shadow result | symbol=%s | would_allow=true",
+                    symbol,
+                )
 
     log.info(
-        "Alert | symbol=%s | format=%s | time_ny=%s | allowed=%s | %s",
+        "Alert | symbol=%s | format=%s | time_ny=%s | allowed=%s | source=%s | %s",
         symbol,
         "text" if is_text else "json",
         now_ny.strftime("%Y-%m-%d %H:%M:%S"),
         allowed,
+        decision_source or "none",
         reason,
     )
 
     if not allowed:
-        return jsonify({"status": "blocked", "reason": reason}), 200
+        blocked = {"status": "blocked", "reason": reason}
+        if volatility_summary is not None:
+            blocked["volatility"] = volatility_summary
+            blocked["volatility_would_allow"] = volatility_route_passes
+        return jsonify(blocked), 200
 
     if not FORWARD_WEBHOOK_URL:
         log.error("FORWARD_WEBHOOK_URL is not set — cannot forward alert")
@@ -503,6 +710,7 @@ def webhook():
         return jsonify({
             "status": "forwarded",
             "reason": reason,
+            "decision_source": decision_source,
             "upstream_status": resp.status_code,
             "currency_cooldown_until_utc": datetime.fromtimestamp(
                 locked_until, tz=UTC_TZ
@@ -569,6 +777,14 @@ def status():
             }
             for currency, lock in active_cooldowns.items()
         ],
+        "volatility_gate": {
+            "mode": VOLATILITY_GATE_MODE,
+            "market_data_receiver_configured": bool(MARKET_DATA_SECRET),
+            "market_data_max_age_seconds": VOL_MARKET_DATA_MAX_AGE_SECONDS,
+            "max_quote_age_seconds": VOL_MAX_QUOTE_AGE_SECONDS,
+            "spread_limits_configured": len(VOL_SPREAD_MAX_PIPS),
+            "market_data": market_data.get_market_data_summary(STATE_DB_PATH),
+        },
     })
 
 
